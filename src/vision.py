@@ -85,13 +85,26 @@ class Segmenter:
         self._segmenter.close()
 
 
+class _NormPt:
+    __slots__ = ("x", "y")
+
+    def __init__(self, x: float, y: float) -> None:
+        self.x = x
+        self.y = y
+
+
+def _remap_x(lms, x0: float, x1: float) -> list[_NormPt]:
+    span = x1 - x0
+    return [_NormPt(x0 + p.x * span, p.y) for p in lms]
+
+
 class HandSeal:
     """Detects the Naruto/Itachi Ram hand seal: both index fingers extended upright & touching, other fingers interlocked/curled."""
 
     def __init__(
         self,
         model_path: Path | None = None,
-        hold_seconds: float = 0.14,
+        hold_seconds: float = 0.10,
         cooldown_seconds: float = 2.2,
     ) -> None:
         path = model_path or (MODELS_DIR / "hand_landmarker.task")
@@ -102,8 +115,8 @@ class HandSeal:
             base_options=mp_python.BaseOptions(model_asset_path=str(path)),
             running_mode=vision.RunningMode.IMAGE,
             num_hands=2,
-            min_hand_detection_confidence=0.35,
-            min_hand_presence_confidence=0.35,
+            min_hand_detection_confidence=0.22,
+            min_hand_presence_confidence=0.22,
         )
         self._landmarker = vision.HandLandmarker.create_from_options(options)
         self._hold_seconds = hold_seconds
@@ -121,7 +134,7 @@ class HandSeal:
         s = max(cls._dist(h[0], h[9]), 0.04)
         idx_ext = (h[5].y - h[8].y) / s
         mid_below = (h[12].y - h[8].y) / s
-        return idx_ext > 0.50 and mid_below > 0.18 and 0.16 <= h[9].x <= 0.84 and 0.18 <= h[9].y <= 0.94
+        return idx_ext > 0.36 and mid_below > 0.12 and 0.08 <= h[9].x <= 0.92 and 0.14 <= h[9].y <= 0.99
 
     @classmethod
     def is_ram_seal(cls, h0, h1) -> tuple[bool, tuple[float, float]]:
@@ -134,14 +147,16 @@ class HandSeal:
         idx_tip_dist = cls._dist(h0[8], h1[8])
         idx_pip_dist = cls._dist(h0[6], h1[6])
 
-        # Both index fingers extended straight upward (tip clearly above PIP and MCP)
+        # Both index fingers upright, or one upright while the second hand's occluded index touches at the PIP
         idx_ext_0 = (h0[5].y - h0[8].y) / scale
         idx_ext_1 = (h1[5].y - h1[8].y) / scale
-        index_upright = (
-            idx_ext_0 > 0.52
-            and idx_ext_1 > 0.52
-            and h0[8].y < h0[6].y
-            and h1[8].y < h1[6].y
+        up0 = idx_ext_0 > 0.38 and h0[8].y < h0[6].y
+        up1 = idx_ext_1 > 0.38 and h1[8].y < h1[6].y
+        both_up = up0 and up1
+        one_up_occluded = (
+            (up0 or up1)
+            and min(idx_tip_dist, idx_pip_dist) < 0.42 * scale
+            and min((h0[5].y - h0[6].y) / scale, (h1[5].y - h1[6].y) / scale) > 0.10
         )
 
         # Middle, ring, and pinky interlocked/curled lower than index tips (rejects flat prayer/open palms)
@@ -152,45 +167,118 @@ class HandSeal:
         pinky_ext_0 = (h0[17].y - h0[20].y) / scale
         pinky_ext_1 = (h1[17].y - h1[20].y) / scale
         others_tucked = (
-            mid_below_0 > 0.22
-            and mid_below_1 > 0.22
-            and max(ring_ext_0, ring_ext_1) < 0.58
-            and max(pinky_ext_0, pinky_ext_1) < 0.58
+            mid_below_0 > 0.14
+            and mid_below_1 > 0.14
+            and max(ring_ext_0, ring_ext_1) < 0.68
+            and max(pinky_ext_0, pinky_ext_1) < 0.68
         )
 
         cx = 0.5 * (h0[9].x + h1[9].x)
         cy = 0.5 * (h0[9].y + h1[9].y)
-        in_chest_zone = 0.14 <= cx <= 0.86 and 0.18 <= cy <= 0.96
+        in_chest_zone = 0.08 <= cx <= 0.92 and 0.14 <= cy <= 0.99
 
         ok = (
-            index_upright
+            (both_up or one_up_occluded)
             and others_tucked
             and in_chest_zone
-            and idx_tip_dist < 0.52 * scale
-            and idx_pip_dist < 0.65 * scale
-            and palm_dist < 1.15 * scale
-            and wrist_dist < 1.85 * scale
+            and min(idx_tip_dist, idx_pip_dist) < 0.78 * scale
+            and idx_pip_dist < 0.85 * scale
+            and palm_dist < 1.35 * scale
+            and 0.12 * scale <= wrist_dist < 2.25 * scale
         )
         return ok, (cx, cy)
+
+    def _detect_lands(self, rgb_img: np.ndarray):
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb_img))
+        return self._landmarker.detect(mp_img).hand_landmarks
+
+    def _try_split_center_crop(self, rgb_img: np.ndarray, orig_h: int, pad_h: int = 0) -> tuple[bool, tuple[float, float]]:
+        """Split frame into overlapping left/right crops so MediaPipe detects each clasped hand independently."""
+        ph, pw = rgb_img.shape[:2]
+        cut_l = int(round(pw * 0.56))
+        cut_r = int(round(pw * 0.44))
+        rl = self._detect_lands(rgb_img[:, :cut_l])
+        if not rl:
+            return False, (0.5, 0.65)
+        rr = self._detect_lands(rgb_img[:, cut_r:])
+        if not rr:
+            return False, (0.5, 0.65)
+        h0 = _remap_x(rl[0], 0.0, cut_l / pw)
+        h1 = _remap_x(rr[0], cut_r / pw, 1.0)
+        s = 0.5 * (max(self._dist(h0[0], h0[9]), 0.04) + max(self._dist(h1[0], h1[9]), 0.04))
+        if (h1[0].x - h0[0].x) < 0.14 * s and (h1[9].x - h0[9].x) < 0.03:
+            return False, (0.5, 0.65)
+        ok, center = self.is_ram_seal(h0, h1)
+        if not ok:
+            return False, (0.5, 0.65)
+        return True, (center[0], min(1.0, center[1] * (orig_h + pad_h) / max(orig_h, 1)))
+
+    def _try_split_joined_hands(self, padded_rgb: np.ndarray, lm, orig_h: int, pad_h: int) -> tuple[bool, tuple[float, float]]:
+        """When MediaPipe NMS merges two joined hands into one, split around the index tip to verify both hands."""
+        ph, pw = padded_rgb.shape[:2]
+        mid_x = int(lm[8].x * pw)
+        overlap = max(18, int(pw * 0.044))
+
+        left_only = padded_rgb.copy()
+        left_only[:, min(pw, mid_x + overlap):] = 0
+        right_only = padded_rgb.copy()
+        right_only[:, :max(0, mid_x - overlap)] = 0
+
+        ll = self._detect_lands(left_only)
+        lr = self._detect_lands(right_only)
+        if len(ll) != 1 or len(lr) != 1:
+            return False, (0.5, 0.65)
+
+        h0, h1 = ll[0], lr[0]
+        s = 0.5 * (max(self._dist(h0[0], h0[9]), 0.04) + max(self._dist(h1[0], h1[9]), 0.04))
+        # Ensure the two halves actually found distinct left/right hands, not the same single palm twice
+        if (h1[0].x - h0[0].x) < 0.14 * s and (h1[9].x - h0[9].x) < 0.03:
+            return False, (0.5, 0.65)
+
+        ok, center = self.is_ram_seal(h0, h1)
+        if not ok:
+            return False, (0.5, 0.65)
+        return True, (center[0], min(1.0, center[1] * (orig_h + pad_h) / max(orig_h, 1)))
 
     def detect(self, rgb_small: np.ndarray, ts_ms: int = 0, now: float | None = None) -> HandSealState:
         now = time.perf_counter() if now is None else now
 
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb_small))
-        res = self._landmarker.detect(mp_img)
+        lands = self._detect_lands(rgb_small)
 
         forming = False
         center = (0.5, 0.65)
 
-        if len(res.hand_landmarks) == 2:
-            forming, center = self.is_ram_seal(res.hand_landmarks[0], res.hand_landmarks[1])
-        elif len(res.hand_landmarks) == 1 and self._single_upright_candidate(res.hand_landmarks[0]):
-            # Fallback flip helps when one overlapped thumb/hand asymmetrically hides the second palm
-            flipped = cv2.flip(rgb_small, 1)
-            res_f = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(flipped)))
-            if len(res_f.hand_landmarks) == 2:
-                forming, center = self.is_ram_seal(res_f.hand_landmarks[0], res_f.hand_landmarks[1])
+        if len(lands) == 2:
+            forming, center = self.is_ram_seal(lands[0], lands[1])
+
+        if not forming:
+            # Flip fallback catches asymmetric thumb/hand overlap
+            lands_f = self._detect_lands(cv2.flip(rgb_small, 1))
+            if len(lands_f) == 2:
+                forming, center = self.is_ram_seal(lands_f[0], lands_f[1])
                 center = (1.0 - center[0], center[1])
+
+        # Bottom-padded + split-hand fallback for palm-only framing and NMS-merged joined hands
+        if not forming:
+            h, w = rgb_small.shape[:2]
+            pad_h = max(32, int(h * 0.22))
+            padded = cv2.copyMakeBorder(rgb_small, 0, pad_h, 0, 0, cv2.BORDER_REPLICATE)
+            lands_p = self._detect_lands(padded)
+            if len(lands_p) == 2:
+                forming, center = self.is_ram_seal(lands_p[0], lands_p[1])
+                center = (center[0], min(1.0, center[1] * (h + pad_h) / max(h, 1)))
+            elif len(lands_p) == 1 and self._single_upright_candidate(lands_p[0]):
+                lands_pf = self._detect_lands(cv2.flip(padded, 1))
+                if len(lands_pf) == 2:
+                    forming, center = self.is_ram_seal(lands_pf[0], lands_pf[1])
+                    center = (1.0 - center[0], min(1.0, center[1] * (h + pad_h) / max(h, 1)))
+                else:
+                    forming, center = self._try_split_joined_hands(padded, lands_p[0], h, pad_h)
+            if not forming:
+                # Center-crop left/right split when low-contrast hoodie/framing hides both hands in full frame
+                forming, center = self._try_split_center_crop(rgb_small, h, 0)
+                if not forming:
+                    forming, center = self._try_split_center_crop(padded, h, pad_h)
 
         if not forming:
             self._hold_start = None

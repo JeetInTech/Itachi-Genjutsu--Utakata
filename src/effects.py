@@ -115,8 +115,8 @@ class CrowSwarm:
 
         self.c_delay = self.rng.uniform(0.03, 0.28, num_crows).astype(np.float32)
         self.c_life = self.rng.uniform(1.15, 1.95, num_crows).astype(np.float32)
-        self.c_scale = self.rng.uniform(0.20, 0.36, num_crows).astype(np.float32)
-        self.c_flap_freq = self.rng.uniform(9.5, 14.5, num_crows).astype(np.float32)
+        self.c_scale = self.rng.uniform(0.22, 0.44, num_crows).astype(np.float32)
+        self.c_flap_freq = self.rng.uniform(6.0, 10.5, num_crows).astype(np.float32)
         self.c_flap_phase = self.rng.uniform(0.0, 2.0 * math.pi, num_crows).astype(np.float32)
         self.c_roll_bias = self.rng.uniform(-0.7, 0.7, num_crows).astype(np.float32)
         self.c_swirl = np.stack(
@@ -156,13 +156,13 @@ class CrowSwarm:
             axis=1,
         ).astype(np.float32)
 
-    def trigger_reappear(self, mask: np.ndarray | None, num_crows: int = 96, num_feathers: int = 100) -> None:
+    def trigger_reappear(self, mask: np.ndarray | None, num_crows: int = 120, num_feathers: int = 105) -> None:
         self.mode = "reappear"
         self.elapsed = 0.0
-        self.duration = 2.0
+        self.duration = 2.05
 
         uv_target = _sample_mask_uvs(mask, num_crows, self.rng)
-        z_target = self.rng.uniform(-2.6, -2.1, num_crows).astype(np.float32)
+        z_target = self.rng.uniform(-2.55, -2.05, num_crows).astype(np.float32)
         self.c_p1 = _uv_to_world(uv_target, z_target, self.aspect)
 
         # Spawn off-screen around perimeter + foreground
@@ -176,47 +176,56 @@ class CrowSwarm:
         # Curved swirl velocity bias for Bezier/arc convergence
         self.c_v0 = np.stack(
             [
-                self.rng.normal(0.0, 1.4, num_crows),
-                self.rng.uniform(0.4, 1.8, num_crows),
-                self.rng.normal(0.0, 0.6, num_crows),
+                self.rng.normal(0.0, 1.35, num_crows),
+                self.rng.uniform(0.35, 1.7, num_crows),
+                self.rng.normal(0.0, 0.55, num_crows),
             ],
             axis=1,
         ).astype(np.float32)
+        # Store shoulder/lower-body straggler flag in acc[:, 0] for staggered sticking/melting
+        lower_body = uv_target[:, 1] > 0.52
         self.c_acc = np.zeros_like(self.c_v0)
-        self.c_delay = self.rng.uniform(0.0, 0.26, num_crows).astype(np.float32)
-        self.c_life = self.rng.uniform(0.85, 1.18, num_crows).astype(np.float32)
-        self.c_scale = self.rng.uniform(0.20, 0.36, num_crows).astype(np.float32)
-        self.c_flap_freq = self.rng.uniform(9.5, 14.5, num_crows).astype(np.float32)
+        self.c_acc[:, 0] = np.where(lower_body & (self.rng.random(num_crows) < 0.45), 1.0, 0.0)
+
+        self.c_delay = self.rng.uniform(0.0, 0.24, num_crows).astype(np.float32)
+        # Flight arrival time ~0.70..0.95s; total life includes sticking/clustering ~1.05..1.55s
+        self.c_life = np.where(
+            self.c_acc[:, 0] > 0.5,
+            self.rng.uniform(1.25, 1.60, num_crows),
+            self.rng.uniform(0.95, 1.25, num_crows),
+        ).astype(np.float32)
+        self.c_scale = self.rng.uniform(0.24, 0.44, num_crows).astype(np.float32)
+        self.c_flap_freq = self.rng.uniform(6.5, 11.0, num_crows).astype(np.float32)
         self.c_flap_phase = self.rng.uniform(0.0, 2.0 * math.pi, num_crows).astype(np.float32)
         self.c_roll_bias = self.rng.uniform(-0.65, 0.65, num_crows).astype(np.float32)
         self.c_swirl = np.stack(
-            [self.rng.uniform(0.10, 0.25, num_crows), self.rng.uniform(4.0, 7.5, num_crows)],
+            [self.rng.uniform(0.10, 0.24, num_crows), self.rng.uniform(4.5, 8.0, num_crows)],
             axis=1,
         ).astype(np.float32)
 
-        # Residual feathers drifting out after materialization
+        # Residual feathers swirling in and clinging briefly before drifting off
         f_uv = _sample_mask_uvs(mask, num_feathers, self.rng)
         f_z0 = self.rng.uniform(-2.5, -1.8, num_feathers).astype(np.float32)
         self.f_p0 = _uv_to_world(f_uv, f_z0, self.aspect)
         f_ang = self.rng.uniform(0.0, 2.0 * math.pi, num_feathers)
-        f_spd = self.rng.uniform(0.6, 2.3, num_feathers)
+        f_spd = self.rng.uniform(0.5, 2.0, num_feathers)
         self.f_v0 = np.stack(
             [
                 np.cos(f_ang) * f_spd,
-                np.sin(f_ang) * f_spd * 0.7 + self.rng.uniform(0.1, 0.9, num_feathers),
-                self.rng.uniform(-0.2, 1.4, num_feathers),
+                np.sin(f_ang) * f_spd * 0.65 + self.rng.uniform(0.0, 0.7, num_feathers),
+                self.rng.uniform(-0.2, 1.2, num_feathers),
             ],
             axis=1,
         ).astype(np.float32)
         self.f_acc = np.stack(
             [
                 self.rng.normal(0.0, 0.35, num_feathers),
-                self.rng.uniform(-1.1, -0.4, num_feathers),
+                self.rng.uniform(-1.0, -0.35, num_feathers),
                 self.rng.normal(0.0, 0.15, num_feathers),
             ],
             axis=1,
         ).astype(np.float32)
-        self.f_delay = self.rng.uniform(0.65, 1.15, num_feathers).astype(np.float32)
+        self.f_delay = self.rng.uniform(0.55, 1.05, num_feathers).astype(np.float32)
         self.f_life = self.rng.uniform(0.75, 1.15, num_feathers).astype(np.float32)
         self.f_scale = self.rng.uniform(0.06, 0.15, num_feathers).astype(np.float32)
         self.f_rot0 = self.rng.uniform(0.0, 2.0 * math.pi, (num_feathers, 3)).astype(np.float32)
@@ -254,19 +263,23 @@ class CrowSwarm:
             alpha = np.clip(u / 0.08, 0.0, 1.0) * np.clip((1.0 - u) / 0.25, 0.0, 1.0)
             scale = self.c_scale[active] * (0.65 + 0.55 * np.clip(u / 0.18, 0.0, 1.0))
         else:
-            # Quadratic Bezier convergence from offscreen p0 -> control -> p1
+            # Quadratic Bezier convergence (u in [0, 0.70]) then stick/cluster tightly onto silhouette (u in [0.70, 1.0])
             p0 = self.c_p0[active]
             p1 = self.c_p1[active]
             ctrl = 0.5 * (p0 + p1) + self.c_v0[active] * 0.45
-            # Smooth ease-in-out
-            s = u * u * (3.0 - 2.0 * u)
+            flight_u = np.clip(u / 0.70, 0.0, 1.0)
+            stick_u = np.clip((u - 0.70) / 0.30, 0.0, 1.0)
+            s = flight_u * flight_u * (3.0 - 2.0 * flight_u)
             inv = 1.0 - s
             pos = (inv[:, None] ** 2) * p0 + (2.0 * inv[:, None] * s[:, None]) * ctrl + (s[:, None] ** 2) * p1
             vel = 2.0 * inv[:, None] * (ctrl - p0) + 2.0 * s[:, None] * (p1 - ctrl)
-            pos[:, 0] += np.sin(a * swirl_freq + phase) * swirl_amp * inv
-            pos[:, 1] += np.cos(a * swirl_freq + phase) * swirl_amp * 0.7 * inv
-            alpha = np.clip(u / 0.14, 0.0, 1.0) * np.clip((1.0 - u) / 0.16, 0.0, 1.0)
-            scale = self.c_scale[active] * (1.15 - 0.55 * s)
+            # Tight flutter/huddle around p1 while sticking together into the body silhouette
+            pos[:, 0] += np.sin(a * swirl_freq + phase) * swirl_amp * (inv + 0.25 * (1.0 - stick_u))
+            pos[:, 1] += np.cos(a * swirl_freq + phase) * swirl_amp * 0.7 * (inv + 0.25 * (1.0 - stick_u))
+            # Keep nose pointed roughly toward silhouette center during settle
+            vel = np.where((flight_u >= 0.98)[:, None], (p1 - ctrl) * 0.35 + np.array([[0.0, 0.05, 0.15]], dtype=np.float32), vel)
+            alpha = np.clip(u / 0.10, 0.0, 1.0) * (1.0 - np.clip((u - 0.80) / 0.20, 0.0, 1.0) ** 1.6)
+            scale = self.c_scale[active] * (1.12 - 0.15 * s - 0.58 * stick_u)
 
         # Clip crows that fly behind camera near plane
         in_front = pos[:, 2] < -0.28

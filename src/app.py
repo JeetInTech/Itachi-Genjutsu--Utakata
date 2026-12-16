@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 import pyvirtualcam
 
-from .audio import SoundEngine
+from .audio import VANISH_CROW_DELAY, SoundEngine
 from .effects import CrowSwarm, EffectState
 from .renderer import QUALITY_PRESETS, Renderer
 from .vision import AsyncHandSeal, EyeInfo, EyeTracker, HandSeal, HandSealState, Segmenter
@@ -142,6 +142,7 @@ def run_app(cfg: AppConfig) -> int:
     hand_seal = AsyncHandSeal()
     eye_tracker = EyeTracker()
     sound = SoundEngine(enabled=cfg.use_sound)
+    print(f"[Itachi] Audio: {sound.device_name}")
     swarm = CrowSwarm(aspect=cfg.width / cfg.height)
 
     vcam: pyvirtualcam.Camera | None = None
@@ -172,6 +173,7 @@ def run_app(cfg: AppConfig) -> int:
     last_eyes: tuple[EyeInfo, EyeInfo] = (EyeInfo(), EyeInfo())
     sharingan_smooth = 0.0
     prev_sharingan_sound = False
+    vanish_burst_started = False
     frame_idx = 0
     fps_smooth = float(cfg.fps)
     last_frame_t = time.perf_counter()
@@ -194,7 +196,7 @@ def run_app(cfg: AppConfig) -> int:
             if mirror:
                 bgr = cv2.flip(bgr, 1)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            rgb_hand = cv2.resize(rgb, (426, 240), interpolation=cv2.INTER_LINEAR)
+            rgb_hand = cv2.resize(rgb, (640, 360), interpolation=cv2.INTER_LINEAR)
             rgb_face = cv2.resize(rgb, (640, 360), interpolation=cv2.INTER_LINEAR)
 
             # Background plate capture sequence
@@ -286,16 +288,17 @@ def run_app(cfg: AppConfig) -> int:
                 if state == EffectState.VISIBLE:
                     state = EffectState.VANISHING
                     state_t0 = now
-                    swarm.trigger_vanish(last_mask, q.num_crows, q.num_feathers)
+                    vanish_burst_started = False
+                    swarm.mode = "idle"
                     sound.play("vanish")
-                    print("[Itachi] Karasu Bunshin! (Vanishing)")
+                    print("[Itachi] Mangekyou Sharingan... (Vanishing)")
                 elif state == EffectState.INVISIBLE:
                     # Capture latest silhouette mask for accurate inward convergence
                     last_mask, _ = segmenter.segment(rgb, ts_ms)
                     last_eyes = eye_tracker.track(rgb_face, ts_ms)
                     state = EffectState.REAPPEARING
                     state_t0 = now
-                    swarm.trigger_reappear(last_mask, q.num_crows, q.num_feathers)
+                    swarm.trigger_reappear(last_mask, int(q.num_crows * 1.25), q.num_feathers)
                     sound.play("reappear")
                     print("[Itachi] The crows gather... (Reappearing)")
 
@@ -303,6 +306,7 @@ def run_app(cfg: AppConfig) -> int:
             t_state = now - state_t0
             dissolve = 0.0
             ink_sil = 0.0
+            ink_sweep = 0.0
             tsukuyomi = 0.0
             genjutsu_grade = 0.0
             target_sharingan = 1.0 if (always_sharingan or seal.forming) else 0.0
@@ -315,26 +319,40 @@ def run_app(cfg: AppConfig) -> int:
                 elif not seal.forming:
                     prev_sharingan_sound = False
             elif state == EffectState.VANISHING:
-                swarm_time = t_state
-                tsukuyomi = _pulse(t_state, 0.0, 0.055, 0.24)
-                ink_sil = _smoothstep(0.01, 0.16, t_state)
-                dissolve = _smoothstep(0.06, 0.55, t_state)
-                genjutsu_grade = 0.85 * (1.0 - _smoothstep(0.30, 1.85, t_state))
-                target_sharingan = 1.0 if t_state < 0.28 else 0.0
-                if t_state >= swarm.duration:
-                    state = EffectState.INVISIBLE
-                    swarm.mode = "idle"
+                if t_state < VANISH_CROW_DELAY:
+                    # 1) Dialog plays ("Mangekyou Sharingan") -> 2) Sharingan "cheng" hits (~1.80s) before disappearing
+                    target_sharingan = 1.0
+                    tsukuyomi = 0.32 * _pulse(t_state, 1.80, 1.88, 2.15)
+                    genjutsu_grade = 0.42 * _smoothstep(1.75, VANISH_CROW_DELAY, t_state)
+                else:
+                    if not vanish_burst_started:
+                        swarm.trigger_vanish(last_mask, q.num_crows, q.num_feathers)
+                        vanish_burst_started = True
+                    t_vanish = t_state - VANISH_CROW_DELAY
+                    swarm_time = t_vanish
+                    tsukuyomi = _pulse(t_vanish, 0.0, 0.055, 0.24)
+                    ink_sil = _smoothstep(0.01, 0.16, t_vanish)
+                    dissolve = _smoothstep(0.06, 0.55, t_vanish)
+                    genjutsu_grade = 0.85 * (1.0 - _smoothstep(0.30, 1.85, t_vanish))
+                    target_sharingan = 1.0 if t_vanish < 0.28 else 0.0
+                    if t_vanish >= swarm.duration:
+                        state = EffectState.INVISIBLE
+                        swarm.mode = "idle"
             elif state == EffectState.INVISIBLE:
                 dissolve = 1.0
                 target_sharingan = 0.0
                 prev_sharingan_sound = False
             elif state == EffectState.REAPPEARING:
                 swarm_time = t_state
-                dissolve = 1.0 - _smoothstep(0.70, 1.24, t_state)
-                ink_sil = _smoothstep(0.65, 0.90, t_state) * (1.0 - _smoothstep(1.02, 1.38, t_state))
-                tsukuyomi = 0.78 * _pulse(t_state, 0.98, 1.07, 1.28)
-                genjutsu_grade = 0.75 * _smoothstep(0.0, 0.25, t_state) * (1.0 - _smoothstep(1.15, 1.88, t_state))
-                target_sharingan = 1.0 if 0.95 <= t_state <= 1.65 else (1.0 if always_sharingan else 0.0)
+                # Phase 1..2: Crows cluster & stick together -> black crow-ink silhouette solidifies (0.58..0.95s)
+                dissolve = 1.0 - _smoothstep(0.58, 0.96, t_state)
+                ink_sil = _smoothstep(0.50, 0.72, t_state)
+                # Phase 3: Head/face melts out of the black crow-ink first, shoulders/chest clear last (0.92..1.52s)
+                ink_sweep = _smoothstep(0.92, 1.52, t_state)
+                tsukuyomi = 0.0
+                genjutsu_grade = 0.72 * _smoothstep(0.0, 0.25, t_state) * (1.0 - _smoothstep(1.15, 1.88, t_state))
+                # Sharingan eyes ignite inside the dark crow silhouette at 0.78s and fade cleanly after reveal
+                target_sharingan = 1.0 if 0.78 <= t_state <= 1.72 else (1.0 if always_sharingan else 0.0)
                 if t_state >= swarm.duration:
                     state = EffectState.VISIBLE
                     swarm.mode = "idle"
@@ -352,6 +370,7 @@ def run_app(cfg: AppConfig) -> int:
                 eyes=last_eyes,
                 swarm=swarm if swarm.mode != "idle" else None,
                 swarm_time=swarm_time,
+                ink_sweep=ink_sweep,
             )
 
             # Send clean frame (no HUD) to OBS Virtual Camera
